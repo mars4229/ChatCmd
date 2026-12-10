@@ -1,0 +1,45 @@
+CHATCMD — INVESTIGATION NOTE
+Issue: macOS osascript CPU usage during elevated restart
+Date observed: 2026-12-11
+Repository: mars4229/ChatCmd
+Source inspected: src/api/system.rs (restart_elevated, spawn_elevated_copy, elevated_ready_listener)
+
+OBSERVED ON USER'S MAC
+- macOS process: /usr/bin/osascript
+- It was launched with:
+  do shell script "<shell command>" with administrator privileges
+- The shell command exports HOME/PATH/USER/LOGNAME/SHELL/TMPDIR, changes to the working directory, then execs the ChatCMD executable with:
+  --elevated-restart-ready-port <port>
+  --elevated-restart-ready-token <token>
+  --elevated-restart-delay-ms 1500
+- osascript PID 72335 ran for about 9 hours 14 minutes.
+- Reported CPU was 16.3%, later 22.9% in ps.
+- pgrep showed the privileged ChatCMD child (PID 72344) and a separate Vite preview process (PID 82521).
+- Sending SIGTERM to osascript stopped it; the ChatCMD child and Vite preview remained running.
+- After stopping osascript, a later top sample showed 88.85% CPU idle. This is a before/after observation, not proof that osascript alone caused all prior load.
+- The process command line contained a per-run ready port and token. The actual token is intentionally not recorded here.
+
+WHAT THE SOURCE CODE DOES
+1. restart_elevated() checks is_elevated().
+2. If not elevated, spawn_elevated_copy() creates a localhost TCP listener on an ephemeral port and a UUID token.
+3. It builds a privileged shell command that execs a replacement ChatCMD process and passes the ready port/token plus a 1500 ms startup delay.
+4. It starts /usr/bin/osascript with:
+   do shell script "<escaped shell command>" with administrator privileges
+5. The original ChatCMD process polls the child status and localhost listener every 50 ms.
+6. When the replacement ChatCMD connects and sends the matching token, spawn_elevated_copy() returns; restart_elevated() schedules the original process to exit after 450 ms.
+7. The replacement process is deliberately kept in the foreground of the privileged shell. The source comment says macOS may reap a background process launched by do shell script when that shell exits, even with nohup.
+8. Because the privileged shell uses exec to run ChatCMD, do shell script / osascript can remain alive for the lifetime of the elevated ChatCMD child. This explains the long lifetime, but does NOT by itself explain why osascript accumulated 16–23% CPU.
+
+OPEN QUESTIONS / INVESTIGATION REQUIRED
+- Why did osascript itself consume substantial CPU while the privileged ChatCMD child was running?
+- Is the CPU figure attributable to osascript, a process accounting/reporting quirk, or work performed in the privileged AppleScript/shell execution path?
+- Does the behavior reproduce on a clean run and on supported macOS versions?
+- Inspect process samples/spindumps and parent/child relationships during a controlled reproduction.
+- Check whether the elevated child sends the ready handshake promptly and whether the original ChatCMD exits as expected.
+- Review whether the design can be changed to retain the elevated child without keeping osascript alive for the full application lifetime, while preserving macOS process lifetime and authorization behavior.
+
+IMPORTANT CONCLUSION
+The source confirms that osascript is an intentional part of ChatCMD's macOS administrator-restart mechanism, not a random launchd job. The foreground exec design can explain why it stays alive. The high CPU usage is not explained by the visible polling loop: that loop runs in the original ChatCMD process and sleeps 50 ms between checks. Do not claim the root cause of the CPU usage is established until a sample/spindump or controlled reproduction confirms it.
+
+Relevant source:
+https://github.com/mars4229/ChatCmd/blob/main/src/api/system.rs
